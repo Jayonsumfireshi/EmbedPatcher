@@ -67,7 +67,7 @@ public final class ElfEmbedder {
         long HASH = c.d(DT_HASH), STR = c.d(DT_STRTAB), SYM = c.d(DT_SYMTAB), STRSZ = c.d(DT_STRSZ),
                 RELA = c.d(DT_RELA), RELASZ = c.d(DT_RELASZ), VERSYM = c.d(DT_VERSYM);
         if (HASH == 0 || STR == 0 || SYM == 0 || RELA == 0) throw new IllegalArgumentException("game lib: missing SysV DT_HASH / tables");
-        if (c.d(DT_INIT) != 0) throw new IllegalArgumentException("game lib already has DT_INIT");
+        long oldInit = c.d(DT_INIT);
         int hashOff = c.off(HASH), strOff = c.off(STR), symOff = c.off(SYM), relaOff = c.off(RELA);
         int verOff = VERSYM == 0 ? -1 : c.off(VERSYM);
         int nbucket = cb.getInt(hashOff), nchain = cb.getInt(hashOff + 4), nsym = nchain;
@@ -84,7 +84,7 @@ public final class ElfEmbedder {
         int hSymOff = h.off(h.d(DT_SYMTAB)), hStrOff = h.off(h.d(DT_STRTAB));
         int hNsym = h.bb.getInt(h.off(hHASH) + 4);
         String hookSoname = h.d(DT_SONAME) != 0 ? h.str(hStrOff, h.d(DT_SONAME)) : "libgfxhook.so";
-        List<long[]> hrel = new ArrayList<>();
+        List<long[]> hrel = new ArrayList<>(); // {offset, info, addend}
         long[][] tabs = {{h.d(DT_RELA), h.d(DT_RELASZ)}, {h.d(DT_JMPREL), h.d(DT_PLTRELSZ)}};
         for (long[] t : tabs) {
             if (t[0] == 0 || t[1] == 0) continue;
@@ -136,13 +136,22 @@ public final class ElfEmbedder {
         int dstrLen = (int) STRSZ; int[] stroffs = new int[need.size()];
         for (int i = 0; i < need.size(); i++) { stroffs[i] = dstrLen; dstrLen += need.get(i).length() + 1; }
 
-        long nph = c.ph.size() + 1 + 4;
+        long nph = c.ph.size() + 1 + 4; // PT_PHDR + old + (RX, RW..., seg3) -- computed below
         List<Ph> hrw = new ArrayList<>(); long lo = Long.MAX_VALUE, hi = 0; int rxFlags = 4;
         for (Ph p : hl) {
             if ((p.flags & 2) != 0) hrw.add(p);
             else { lo = Math.min(lo, p.vaddr); hi = Math.max(hi, p.vaddr + p.filesz); rxFlags |= p.flags & 1; }
         }
         boolean hasRx = lo != Long.MAX_VALUE;
+        long stubRel = -1;
+        if (oldInit != 0) {
+            if (!hasRx) throw new IllegalArgumentException("hook has no code segment");
+            stubRel = al(hi, 4); hi = stubRel + 24;
+            for (Ph p : hrw) if (hi > (p.vaddr & ~0xfffL)) throw new IllegalArgumentException("no room for init chain stub");
+            if (Math.abs(oldInit - (B + stubRel + 8)) > (1L << 26) || Math.abs(initFn - (stubRel + 12)) > (1L << 26))
+                throw new IllegalArgumentException("init chain stub out of branch range");
+            log.log("game lib already has a constructor (DT_INIT 0x" + Long.toHexString(oldInit) + ") - chaining");
+        }
         int oldCount = 0; for (Ph p : c.ph) if (p.type != PT_PHDR) oldCount++;
         nph = 1 + oldCount + (hasRx ? 1 : 0) + hrw.size() + 1;
 
@@ -158,6 +167,13 @@ public final class ElfEmbedder {
 
         for (Ph p : hl) System.arraycopy(hookBytes, (int) p.off, out, (int) (FO + p.vaddr), (int) p.filesz);
 
+        if (stubRel >= 0) {
+            int sp = (int) (FO + stubRel);
+            ob.putInt(sp, 0xA9BF7BFD); ob.putInt(sp + 4, 0x910003FD);
+            ob.putInt(sp + 8, 0x94000000 | (int) (((oldInit - (B + stubRel + 8)) >> 2) & 0x3ffffff));
+            ob.putInt(sp + 12, 0x94000000 | (int) (((initFn - (stubRel + 12)) >> 2) & 0x3ffffff));
+            ob.putInt(sp + 16, 0xA8C17BFD); ob.putInt(sp + 20, 0xD65F03C0);
+        }
         int ho = s3 + (int) pos[1];
         ob.putInt(ho, nbucket); ob.putInt(ho + 4, nchain + need.size());
         System.arraycopy(cleanBytes, hashOff + 8, out, ho + 8, 4 * (nbucket + nchain));
@@ -183,7 +199,7 @@ public final class ElfEmbedder {
         System.arraycopy(cleanBytes, relaOff, out, ro, (int) RELASZ);
         System.arraycopy(newRel, 0, out, ro + (int) RELASZ, newRel.length);
 
-        List<long[]> np = new ArrayList<>();
+        List<long[]> np = new ArrayList<>(); // type,flags,off,vaddr,paddr,filesz,memsz,align
         np.add(new long[]{PT_PHDR, 4, O3 + pos[0], V3 + pos[0], V3 + pos[0], nph * 56, nph * 56, 8});
         for (Ph p : c.ph) if (p.type != PT_PHDR)
             np.add(new long[]{p.type, p.flags, p.off, p.vaddr, p.paddr, p.filesz, p.memsz, p.align});
@@ -206,9 +222,10 @@ public final class ElfEmbedder {
             else if (t == DT_STRTAB) v = V3 + pos[3]; else if (t == DT_STRSZ) v = dstrLen;
             else if (t == DT_VERSYM) v = V3 + pos[4]; else if (t == DT_RELA) v = V3 + pos[5];
             else if (t == DT_RELASZ) v = RELASZ + newRel.length;
+            else if (t == DT_INIT && stubRel >= 0) v = B + stubRel;
             de.add(new long[]{t, v});
         }
-        de.add(new long[]{DT_INIT, B + initFn});
+        if (stubRel < 0) de.add(new long[]{DT_INIT, B + initFn});
         if (de.size() + 1 > c.dynCount) throw new IllegalArgumentException("no spare .dynamic slot");
         for (int i = 0; i < c.dynCount; i++) {
             long t = i < de.size() ? de.get(i)[0] : 0, v = i < de.size() ? de.get(i)[1] : 0;
@@ -230,4 +247,4 @@ public final class ElfEmbedder {
         log.log("done: " + cleanBytes.length + " -> " + out.length + " bytes");
         return out;
     }
-                                                                                      }
+}
